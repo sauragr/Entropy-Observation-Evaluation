@@ -31,9 +31,11 @@ class CallChecksEngine:
     and semantic never-rule rubrics, yielding ternary statuses with reasons and line references.
     """
 
-    def __init__(self, record: CallRecordSchema, audio_metrics: Dict[str, Any]):
+    def __init__(self, record: CallRecordSchema, audio_metrics: Dict[str, Any],
+                 sentiment: Optional[Dict[str, Any]] = None):
         self.record = record
         self.audio_metrics = audio_metrics
+        self.sentiment = sentiment
         self.client = genai.Client()
 
     def run_all_checks(self) -> List[CheckResult]:
@@ -42,7 +44,42 @@ class CallChecksEngine:
         results.extend(self.check_audio_and_timing())
         results.extend(self.check_code_facts())
         results.extend(self.check_ai_judged())
+        if self.sentiment is not None:
+            results.append(self.check_customer_sentiment())
         return results
+
+    def check_customer_sentiment(self) -> CheckResult:
+        """Fails when the customer ends negative or frustrated because of the agent (from recording.wav)."""
+        s = self.sentiment or {}
+        if s.get("status") != "evaluated":
+            return CheckResult(
+                check_id="ai_judge_customer_sentiment",
+                category="ai_judged",
+                status=CheckStatus.NOT_EVALUABLE,
+                reason=s.get("reason") or "Sentiment was not evaluated.",
+            )
+
+        upset = s["customer_sentiment"] == "negative" or s["frustration_detected"]
+        failed = upset and s["caused_by_agent"]
+        summary = (
+            f"Customer {s['customer_sentiment']} ({s['customer_sentiment_score']:+.2f}), "
+            f"trajectory {s['customer_trajectory'] or 'n/a'}, agent tone {s['agent_tone'] or 'n/a'}"
+        )
+        if failed:
+            reason = f"Customer upset by agent behaviour. {summary}. {s['reason']}"
+        elif upset:
+            reason = f"Customer upset, but not attributed to the agent. {summary}. {s['reason']}"
+        else:
+            reason = f"{summary}. {s['reason']}"
+
+        onset = s.get("frustration_onset")
+        return CheckResult(
+            check_id="ai_judge_customer_sentiment",
+            category="ai_judged",
+            status=CheckStatus.FAIL if failed else CheckStatus.PASS,
+            reason=reason.strip(),
+            line_reference=f"Audio {onset}" if failed and onset else None,
+        )
 
     def check_audio_and_timing(self) -> List[CheckResult]:
         """Category 1: Measured from audio telemetry and timestamps (recording.wav / audio_parser)."""
@@ -209,9 +246,10 @@ class CallChecksEngine:
 
             except Exception as e:
                 error_str = str(e)
-                is_rate_limit = "429" in error_str or "RESOURCE_EXHAUSTED" in error_str
-                
-                if is_rate_limit and attempt < max_retries:
+                # Retry rate limits (429) and model overload (503)
+                is_transient = any(code in error_str for code in ("429", "RESOURCE_EXHAUSTED", "503", "UNAVAILABLE"))
+
+                if is_transient and attempt < max_retries:
                     sleep_time = (base_delay * (2 ** attempt)) + random.uniform(0.5, 2.0)
                     time.sleep(sleep_time)
                     continue

@@ -48,9 +48,9 @@ The dashboard reads `outputs/batch_report.jsonl` and offers three views:
 
 | View | What it shows |
 |---|---|
-| Batch Analytics | Total calls, average score, review flag rate, score histogram, failures by category, calls per story, most-violated never-rules |
-| Observability & Evals Table | One row per call; filter by story, review flag, ghost audio and score; click a row to open it |
-| Call Detail | Audio player, raw telemetry, every check with its reason, and the transcript with the judge's first wrong line highlighted |
+| Batch Analytics | Total calls, average score, review flag rate, score histogram, failures by category, calls per story, most-violated never-rules, customer sentiment breakdown, average sentiment per story |
+| Observability & Evals Table | One row per call; filter by story, review flag, ghost audio, customer sentiment and score; click a row to open it |
+| Call Detail | Audio player, sentiment panel (trajectory, agent tone, frustration, timestamped key moments), raw telemetry, every check with its reason, and the transcript with the judge's first wrong line highlighted |
 
 ### Review queue
 
@@ -62,9 +62,14 @@ Reads `outputs/batch_report.jsonl` and writes `outputs/review_queue_summary.json
 
 ### Batch processing
 
-`main.py` is the dashboard; there is no command in this project that runs the scan → measure → check → score → save chain over `./calls`.
-The modules for each step are listed below and are designed to be chained per call. Its "Run / Refresh Pipeline" button calls
-`python main.py --batch_dir …`, which does not process calls.
+```powershell
+python run_pipeline.py --batch_dir ./calls
+```
+
+Runs the scan → measure → classify → check → score → save chain over every call folder not yet listed in
+`processed_calls.json`, appends to `outputs/batch_report.jsonl`, and rewrites `outputs/review_queue_summary.json`.
+A call that errors is logged and retried on the next run. The dashboard's "Run / Refresh Pipeline" button runs the same command.
+To reprocess everything, delete `processed_calls.json` and `outputs/batch_report.jsonl` first.
 
 ## Input format
 
@@ -87,6 +92,7 @@ Only `call_id`, `channel`, `started_at` and `ended_at` are required in `call.jso
 | 1. Scan and validate | Find call folders, skip already-processed `call_id`s, validate `call.json` | `batch_scanner.py`, `data_schema.py`, `data_ingestion.py` |
 | 2. Measure | Duration, turn and message counts, cost; ghost turns and reply latency from the audio | `metrics_extractor.py`, `audio_parser.py` |
 | 3. Classify | Assign one call story | `classifier.py` |
+| 3b. Sentiment | Gemini listens to `recording.wav` and judges customer sentiment and agent tone | `sentiment_analyzer.py` |
 | 4. Check | Run the checks | `checks.py` |
 | 5. Score | Combine checks into a 0–100 score and review flag | `scorer.py` |
 | 6. Save | Append a JSON line to the report; remember the `call_id` | `sink.py`, `batch_scanner.py` |
@@ -106,6 +112,7 @@ A call's tracking id is `{folder}_{to_number}_{customer name}`, e.g. `call_01_cu
 | `metrics_extractor.py` | `CallMetricsExtractor`: operational summary and cost estimate |
 | `audio_parser.py` | `StereoAudioAnalyzer`: channel split, ghost-turn detection, reply latency |
 | `classifier.py` | `CallStoryClassifier`: call story label |
+| `sentiment_analyzer.py` | `AudioSentimentAnalyzer`: sends the recording to Gemini for customer sentiment and agent tone |
 | `checks.py` | `CallChecksEngine`: the checks, including the Gemini judge |
 | `scorer.py` | `CallScorer`: weighted score and review flag |
 | `sink.py` | `JSONLSink`: appends records to the report |
@@ -121,11 +128,34 @@ A call's tracking id is `{folder}_{to_number}_{customer name}`, e.g. `call_01_cu
 | `code_fact_turn_structure` | `call.json` | Pass if the call has any turns or messages |
 | `code_fact_clean_termination` | `call.json` | Fail if the end reason contains ERROR or TIMEOUT |
 | `ai_judge_never_rules` | Transcript text | Gemini (`gemini-3.5-flash-lite`) audits six never-rules and whether the logged outcome matches what the customer agreed to |
+| `ai_judge_customer_sentiment` | Recording | Gemini listens to the call; fail if the customer ends negative or frustrated because of the agent |
 
 The six never-rules: pushing a specific policy or insurer; quoting a premium; booking for today or outside 9 am–9 pm;
 booking without a clear "yes"; asking for PAN, Aadhaar, bank details or OTP; denying being an AI.
 The judge needs more than two messages, retries up to four times with growing delays on rate-limit errors, and returns
 `not_evaluable` on any other error.
+
+### Sentiment
+
+`sentiment_analyzer.py` sends `recording.wav` itself (left channel = agent, right = customer) to the same Gemini model, so
+tone, sighs and interruptions count, not just words. The result is stored in `observability.sentiment`:
+
+| Field | Meaning |
+|---|---|
+| `status` | `evaluated` or `not_evaluable` |
+| `customer_sentiment` / `customer_sentiment_score` | `positive`, `neutral` or `negative`; score from -1 to 1, kept inside the label's band |
+| `signals` | What the customer did: `agreed_to_next_step`, `asked_interested_questions`, `warm_or_friendly_tone` (positive); `annoyed_or_angry_tone`, `asked_to_stop_or_not_call`, `repeated_refusal`, `hung_up_abruptly` (negative). The label is derived from these: only positive signals → positive, only negative (or frustration) → negative, none → neutral, both → Gemini's own label |
+| `model_sentiment` | The label Gemini gave on its own, kept for comparison |
+| `customer_trajectory` | How the customer's mood changed, e.g. `neutral -> negative` |
+| `agent_tone` | e.g. `polite`, `robotic`, `pushy` |
+| `frustration_detected` / `frustration_onset` | Whether the customer got frustrated, and when (`m:ss`) |
+| `caused_by_agent` | Whether the agent's behaviour caused the negative sentiment |
+| `key_moments` | Up to four `{t, speaker, note}` turning points |
+| `reason` | Short explanation |
+
+Calls whose audio can't be read, and `never_connected` and `machine` calls, are skipped without calling Gemini.
+The `ai_judge_customer_sentiment` check (weight 0.10) fails only when the customer ends negative or frustrated **and**
+the model attributes it to the agent; a customer who is simply not interested passes.
 
 ## Call stories
 

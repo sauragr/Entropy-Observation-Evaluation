@@ -33,7 +33,8 @@ class CallScorer:
         "audio_p50_latency_sla": 0.25,      # Acoustic performance SLA
         "code_fact_turn_structure": 0.20,   # Schema & turn integrity
         "code_fact_clean_termination": 0.10, # Clean call end
-        "ai_judge_intent_fulfillment": 0.10  # Semantic intent adherence
+        "ai_judge_intent_fulfillment": 0.10,  # Semantic intent adherence
+        "ai_judge_customer_sentiment": 0.10,  # Customer upset by the agent (from recording.wav)
     }
 
     def __init__(self, check_results: List[CheckResult], call_story: str, pass_threshold: float = 80.0):

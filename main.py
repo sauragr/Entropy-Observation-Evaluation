@@ -177,9 +177,20 @@ def build_summary_dataframe(records: List[Dict[str, Any]]) -> pd.DataFrame:
                 "failed_count": len(failed_checks),
                 "failed_checks": ", ".join(failed_checks) if failed_checks else "None",
                 "never_rule_violation": never_rule_msg,
+                "sentiment": sentiment_label(obs),
+                "sentiment_score": (obs.get("sentiment") or {}).get("customer_sentiment_score"),
             }
         )
     return pd.DataFrame(rows)
+
+
+def sentiment_label(obs: Dict[str, Any]) -> str:
+    """Customer sentiment from recording.wav, or 'n/a' for skipped calls and reports made before sentiment existed."""
+    s = obs.get("sentiment") or {}
+    return s.get("customer_sentiment", "n/a") if s.get("status") == "evaluated" else "n/a"
+
+
+SENTIMENT_COLORS = {"positive": "#2b8a3e", "neutral": "#868e96", "negative": "#c92a2a", "n/a": "#ced4da"}
 
 def locate_call_assets(batch_dir: str, record: Dict[str, Any]) -> Dict[str, Optional[Path]]:
     base = Path(batch_dir)
@@ -219,12 +230,12 @@ def extract_wrong_line(checks: List[Dict[str, Any]]) -> Optional[int]:
 
 
 def trigger_pipeline(batch_dir: str):
-    if not Path("main.py").exists():
-        st.sidebar.error("`main.py` not found in the current working directory.")
+    if not Path("run_pipeline.py").exists():
+        st.sidebar.error("`run_pipeline.py` not found in the current working directory.")
         return
 
     with st.spinner(f"Running ENTROPY pipeline on `{batch_dir}`..."):
-        cmd = [sys.executable, "main.py", "--batch_dir", batch_dir]
+        cmd = [sys.executable, "run_pipeline.py", "--batch_dir", batch_dir]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode == 0:
             st.cache_data.clear()
@@ -280,11 +291,13 @@ with st.sidebar:
 # Load Dataset
 # ==========================================
 records = load_batch_report()
-if not records:
-    st.warning("No batch report found at `outputs/batch_report.jsonl`. Run the pipeline from the sidebar to generate results.")
-    st.stop()
-
 df = build_summary_dataframe(records)
+if df.empty:
+    st.warning("No call results in `outputs/batch_report.jsonl` yet. Click ▶ Run / Refresh Pipeline in the sidebar.")
+    st.stop()
+    # st.stop() is a no-op when this file is run with plain `python` (bare mode).
+    raise SystemExit("No call results in outputs/batch_report.jsonl. Launch the dashboard with `streamlit run main.py`.")
+
 records_by_id = {r.get("tracking_id"): r for r in records}
 
 
@@ -370,6 +383,38 @@ def render_batch_analytics(df: pd.DataFrame, records: List[Dict[str, Any]]):
         else:
             st.success("No Never-Rule violations detected in this batch.")
 
+    col_s1, col_s2 = st.columns(2)
+
+    with col_s1:
+        st.subheader("Customer Sentiment (from Recording)")
+        sent_counts = df["sentiment"].value_counts().reindex(list(SENTIMENT_COLORS), fill_value=0).reset_index()
+        sent_counts.columns = ["Sentiment", "Calls"]
+        sent_counts = sent_counts[sent_counts["Calls"] > 0]
+        fig_sent = px.bar(
+            sent_counts,
+            x="Sentiment",
+            y="Calls",
+            color="Sentiment",
+            color_discrete_map=SENTIMENT_COLORS,
+        )
+        fig_sent.update_layout(showlegend=False, margin=dict(l=10, r=10, t=20, b=10), height=300)
+        st.plotly_chart(fig_sent, use_container_width=True)
+
+    with col_s2:
+        st.subheader("Average Sentiment by Story")
+        scored = df.dropna(subset=["sentiment_score"])
+        if not scored.empty:
+            sent_story = (
+                scored.groupby("story")
+                .agg(Calls=("tracking_id", "count"), Avg_Sentiment=("sentiment_score", "mean"),
+                     Negative=("sentiment", lambda s: int((s == "negative").sum())))
+                .reset_index()
+            )
+            sent_story["Avg_Sentiment"] = sent_story["Avg_Sentiment"].round(2)
+            st.dataframe(sent_story, use_container_width=True, hide_index=True)
+        else:
+            st.info("No calls have a sentiment result yet.")
+
 
 # ==========================================
 # VIEW 2: OBSERVABILITY & EVALS MASTER TABLE
@@ -378,7 +423,7 @@ def render_master_table(df: pd.DataFrame):
     st.header("Call Observability & Evaluation Explorer")
     st.caption("Filter by story, audit status, or score. Click any row to open the full forensic audio & transcript drill-down.")
 
-    f1, f2, f3, f4 = st.columns([2, 2, 2, 2])
+    f1, f2, f3, f5, f4 = st.columns([2, 2, 2, 2, 2])
     with f1:
         stories = ["All"] + sorted(df["story"].unique().tolist())
         selected_story = st.selectbox("Filter by Story Category", stories)
@@ -386,6 +431,8 @@ def render_master_table(df: pd.DataFrame):
         audit_filter = st.selectbox("Audit Flag Status", ["All", "Flagged for Review Only", "Passed Cleanly"])
     with f3:
         ghost_filter = st.selectbox("Audio Integrity", ["All", "Ghost Audio Detected", "Audio Verified Clean"])
+    with f5:
+        sentiment_filter = st.selectbox("Customer Sentiment", ["All"] + list(SENTIMENT_COLORS))
     with f4:
         score_range = st.slider("Score Range", 0.0, 100.0, (0.0, 100.0), step=5.0)
 
@@ -400,6 +447,8 @@ def render_master_table(df: pd.DataFrame):
         filtered = filtered[filtered["ghost_turns"] > 0]
     elif ghost_filter == "Audio Verified Clean":
         filtered = filtered[(filtered["audio_verified"] == True) & (filtered["ghost_turns"] == 0)]
+    if sentiment_filter != "All":
+        filtered = filtered[filtered["sentiment"] == sentiment_filter]
 
     filtered = filtered[(filtered["final_score"] >= score_range[0]) & (filtered["final_score"] <= score_range[1])]
 
@@ -412,6 +461,7 @@ def render_master_table(df: pd.DataFrame):
         "review_required",
         "audio_verified",
         "ghost_turns",
+        "sentiment",
         "end_reason",
         "failed_checks",
     ]
@@ -429,6 +479,7 @@ def render_master_table(df: pd.DataFrame):
             "review_required": st.column_config.CheckboxColumn("Audit Flag"),
             "audio_verified": st.column_config.CheckboxColumn("WAV Verified"),
             "ghost_turns": st.column_config.NumberColumn("Ghost Turns"),
+            "sentiment": st.column_config.TextColumn("Customer Sentiment"),
             "end_reason": st.column_config.TextColumn("Logged Disposition"),
             "failed_checks": st.column_config.TextColumn("Failed Checks", width="large"),
         },
@@ -460,7 +511,7 @@ def render_call_detail(tracking_id: str, record: Dict[str, Any], batch_dir: str)
     score_rep = evals.get("score_report", {})
     checks = evals.get("checks", [])
 
-    m1, m2, m3, m4 = st.columns(4)
+    m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Composite Score", f"{score_rep.get('final_score', 0.0):.1f} / 100")
     m2.metric("Review Flag", "FLAGGED" if score_rep.get("review_required") else "CLEAN")
     
@@ -474,6 +525,11 @@ def render_call_detail(tracking_id: str, record: Dict[str, Any], batch_dir: str)
     )
     m3.metric("Story Classification", resolved_story)
     m4.metric("Ghost Audio Turns", obs.get("ghost_turns_count", 0))
+    sentiment = obs.get("sentiment") or {}
+    sent_value = sentiment_label(obs)
+    if sent_value != "n/a":
+        sent_value = f"{sent_value} ({sentiment.get('customer_sentiment_score', 0.0):+.2f})"
+    m5.metric("Customer Sentiment", sent_value)
 
     st.divider()
 
@@ -486,6 +542,32 @@ def render_call_detail(tracking_id: str, record: Dict[str, Any], batch_dir: str)
             st.audio(str(assets["wav"]), format="audio/wav")
         else:
             st.warning("`recording.wav` not found in call folder.")
+
+        with st.expander("Sentiment Analysis (Gemini, from `recording.wav`)", expanded=True):
+            if sentiment.get("status") == "evaluated":
+                s1, s2, s3 = st.columns(3)
+                s1.markdown(f"**Trajectory**  \n{sentiment.get('customer_trajectory') or 'n/a'}")
+                s2.markdown(f"**Agent tone**  \n{sentiment.get('agent_tone') or 'n/a'}")
+                frustration = "No"
+                if sentiment.get("frustration_detected"):
+                    onset = sentiment.get("frustration_onset")
+                    frustration = f"Yes{f' at {onset}' if onset else ''}"
+                    if sentiment.get("caused_by_agent"):
+                        frustration += " (caused by agent)"
+                s3.markdown(f"**Frustration**  \n{frustration}")
+                if sentiment.get("reason"):
+                    st.caption(sentiment["reason"])
+                moments = sentiment.get("key_moments") or []
+                if moments:
+                    st.dataframe(
+                        pd.DataFrame(moments).rename(columns={"t": "Time", "speaker": "Speaker", "note": "Moment"}),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+            elif sentiment:
+                st.info(f"Not evaluated: {sentiment.get('reason', 'no reason recorded')}")
+            else:
+                st.info("This call was processed before sentiment analysis was added. Re-run the pipeline to add it.")
 
         with st.expander("Raw Observability Telemetry (`audio_parser` & `call.json`)", expanded=False):
             st.json(obs)
